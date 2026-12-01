@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import config as C
 
@@ -33,10 +35,81 @@ def owned() -> bool:
     return _proc is not None and _proc.poll() is None
 
 
+def _exe() -> str:
+    return str(C.SDCPP_DIR / ("sd-server.exe" if sys.platform == "win32" else "sd-server"))
+
+
+def _listener_pid() -> int | None:
+    """PID of the process listening on SD_PORT (Windows only; None if unknown)."""
+    # Reads the IPv4 listener table with GetExtendedTcpTable (no netstat: its output is
+    # localized and is not captured when the app runs windowless from Task Scheduler).
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    get_table = ctypes.windll.iphlpapi.GetExtendedTcpTable
+    size = wintypes.DWORD(0)
+    get_table(None, ctypes.byref(size), False, socket.AF_INET, 3, 0)  # 3 = TCP_TABLE_OWNER_PID_LISTENER
+    buf = ctypes.create_string_buffer(size.value)
+    if get_table(buf, ctypes.byref(size), False, socket.AF_INET, 3, 0) != 0:
+        return None
+    count = wintypes.DWORD.from_buffer(buf).value
+    # Each MIB_TCPROW_OWNER_PID row: state, local addr, local port, remote addr, remote port, pid.
+    rows = (wintypes.DWORD * (count * 6)).from_buffer(buf, ctypes.sizeof(wintypes.DWORD))
+    for i in range(count):
+        port, pid = rows[i * 6 + 2], rows[i * 6 + 5]
+        if socket.ntohs(port & 0xFFFF) == C.SD_PORT:
+            return int(pid)
+    return None
+
+
+def _image_path(pid: int) -> str | None:
+    """Full executable path of a process (Windows only)."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buf))
+        return buf.value if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)) else None
+    finally:
+        k32.CloseHandle(h)
+
+
+async def _stop_orphan() -> bool:
+    """Stop an sd-server left over from an earlier run of the app.
+
+    The app never restarts an sd-server it didn't start, so a leftover one that is
+    broken (e.g. Vulkan "device lost" after a GPU reset: it still answers HTTP but every
+    job fails) would stay broken until stop.bat. Only our own sd-server.exe is stopped;
+    an sd-server from somewhere else is left alone and used as before.
+    """
+    pid = _listener_pid()
+    if pid is None:
+        return False
+    path = _image_path(pid)
+    if not path or os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(_exe())):
+        return False
+    log.warning("stopping sd-server left over from an earlier run (pid %s)", pid)
+    try:
+        os.kill(pid, 9)  # on Windows: TerminateProcess
+    except OSError as e:
+        log.warning("could not stop pid %s: %s", pid, e)
+        return False
+    for _ in range(40):
+        if not port_open():
+            return True
+        await asyncio.sleep(0.25)
+    return not port_open()
+
+
 def command(model: str = "turbo") -> list[str]:
     m = C.MODEL_ROOT
     return [
-        str(C.SDCPP_DIR / ("sd-server.exe" if sys.platform == "win32" else "sd-server")),
+        _exe(),
         "--model-dir", str(m),
         "--diffusion-model", str(m / C.MODELS[model]),
         "--vae", str(m / C.VAE),
@@ -85,7 +158,9 @@ async def ensure_running(model: str | None = None, timeout: float = 90, force: b
     global _proc, current_model
     async with _lock:
         want = model or current_model
-        if port_open():
+        if port_open() and not owned() and await _stop_orphan():
+            pass  # fall through and start a fresh one (new GPU context, known model)
+        elif port_open():
             if not owned() or (want == current_model and not force):
                 return True
             log.warning("restarting sd-server (%s -> %s)", current_model, want)
@@ -99,7 +174,7 @@ async def ensure_running(model: str | None = None, timeout: float = 90, force: b
                     break
                 await asyncio.sleep(0.25)
         current_model = want
-        exe = C.SDCPP_DIR / ("sd-server.exe" if sys.platform == "win32" else "sd-server")
+        exe = Path(_exe())
         if not exe.exists():
             log.error("sd-server not found at %s (run setup)", exe)
             return False
