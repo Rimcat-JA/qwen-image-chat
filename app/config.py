@@ -130,6 +130,7 @@ NANOGPT_MODEL = str(_get("nanogpt_model", "deepseek/deepseek-v4.1-flash-1214-unc
 NANOGPT_MODEL_CHOICES = {
     "glm": ("z-ai/glm-5.3-flash-uncensored", "GLM 5.3 Flash Uncensored（サブスク）"),
     "deepseek": ("deepseek/deepseek-v4.1-flash-1214-uncensored", "DeepSeek V4.1 Flash 1214 Uncensored（サブスク）"),
+    "kimi": ("yetalabs/kimi-k3.1-pro-abliterated", "Kimi K3.1 Pro Abliterated（サブスク）"),
 }
 _extra = _get("nanogpt_model_choices", {})  # {"name": "model/id"} in local.json adds more
 if isinstance(_extra, dict):
