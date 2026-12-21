@@ -50,7 +50,9 @@ HELP_CHAT = """💬 会話もできる画像生成ボット
 
 コマンド
 /new 新しい会話を始める
-/llm 会話に使う AI モデルを選ぶ"""
+/llm 会話に使う AI モデルを選ぶ
+/think off|low|medium|high|max 答える前にどれだけ考えるか
+/search on|off 必要なときにウェブを検索する"""
 
 HELP_COMMON = """
 /quality fast|standard|high 画質（約1MP/2MP/4MP）
@@ -123,6 +125,8 @@ COMMANDS_CHAT = [
     {"command": "image", "description": "必ず画像を作る: /image 指示"},
     {"command": "chat", "description": "必ず文章で答える: /chat 質問"},
     {"command": "llm", "description": "会話に使う AI モデルを選ぶ"},
+    {"command": "think", "description": "推論レベル: off / low / medium / high / max"},
+    {"command": "search", "description": "ウェブ検索: on / off"},
 ]
 COMMANDS = [
     {"command": "new", "description": "新しい会話を始める"},
@@ -320,12 +324,24 @@ class Bot:
             await self.call("sendMessage", chat_id=chat_id, text=f"プロンプト強化を {arg} にしました。")
         elif cmd == "/llm" and chat.enabled():
             await self.on_llm(chat_id, st, text.partition(" ")[2].strip())
+        elif cmd == "/think" and chat.enabled():
+            await self.on_think(chat_id, st, arg)
+        elif cmd == "/search" and chat.enabled():
+            if arg in ("on", "off"):
+                st["search"] = arg == "on"
+                self.save_state()
+            await self.call("sendMessage", chat_id=chat_id, text=f"ウェブ検索: {self.search_label(st)}\n\n"
+                            "on のときは、会話 AI が必要と判断したときだけ検索します"
+                            f"（1回の質問で最大{C.WEB_SEARCH_MAX}回）。検索するたびに NanoGPT の残高から料金が引かれます。\n"
+                            "/search on または /search off で切り替えます。")
         elif cmd == "/settings":
             lines = [f"画像モデル: {st['model']}", f"画質: {st['quality']}",
                      f"プロンプト強化: {'on' if st['use_llm'] else 'off'}"]
             if chat.enabled():
                 lines.append(f"会話 AI: {chat.model_label(st.get('llm') or C.NANOGPT_MODEL)}"
                              + ("" if st.get("llm") else "（既定）"))
+                lines.append(f"推論レベル: {await self.think_label(st)}")
+                lines.append(f"ウェブ検索: {self.search_label(st)}")
             await self.call("sendMessage", chat_id=chat_id, text="\n".join(lines))
         else:
             await self.call("sendMessage", chat_id=chat_id, text="不明なコマンドです。\n\n" + help_text())
@@ -353,6 +369,47 @@ class Bot:
             lines.append(f"{mark}/llm {name} — {label}" + ("  ※既定" if mid == C.NANOGPT_MODEL else ""))
         lines += ["", "/llm default で既定に戻します。NanoGPT のモデル ID を直接指定することもできます。"]
         await self.call("sendMessage", chat_id=chat_id, text="\n".join(lines))
+
+    def search_label(self, st: dict) -> str:
+        if C.WEB_SEARCH_MAX <= 0:
+            return "off（local.json の web_search_max で無効）"
+        return "on" if st.get("search", C.WEB_SEARCH) else "off"
+
+    async def think_label(self, st: dict) -> str:
+        """The chat's reasoning level, and what the current model gets if it differs."""
+        want = st.get("think")
+        if not want:
+            return "モデルの既定"
+        name = {"none": "off"}
+        used = chat.fit_effort(want, await chat.supported_efforts(st.get("llm") or C.NANOGPT_MODEL))
+        if used == want:
+            return name.get(want, want)
+        note = f"このモデルでは {name.get(used, used)} で動きます" if used else "このモデルは推論レベルに対応していません"
+        return f"{name.get(want, want)}（{note}）"
+
+    async def on_think(self, chat_id: int, st: dict, arg: str) -> None:
+        """/think          -> show the level and the ones the current model supports
+           /think high     -> reason at that level in this chat (off = none)
+           /think default  -> send no setting (the model's default)"""
+        level = {"off": "none", "on": "medium"}.get(arg, arg)
+        if arg in ("default", "既定", "reset"):
+            st.pop("think", None)
+        elif level in chat.EFFORTS:
+            st["think"] = level
+        else:
+            model = st.get("llm") or C.NANOGPT_MODEL
+            sup = await chat.supported_efforts(model)
+            names = " / ".join("off" if e == "none" else e for e in (chat.EFFORTS if sup is None else sup))
+            lines = [f"推論レベル（このチャットだけに適用）: {await self.think_label(st)}", "",
+                     f"{chat.model_label(model)} で使えるレベル: {names or 'なし'}", "",
+                     "/think high のように指定します。高いほどよく考えますが、返答が遅くなることがあります。",
+                     "/think default でモデルの既定に戻します。"]
+            if arg:
+                lines.insert(0, f"「{arg}」というレベルはありません。\n")
+            await self.call("sendMessage", chat_id=chat_id, text="\n".join(lines))
+            return
+        self.save_state()
+        await self.call("sendMessage", chat_id=chat_id, text=f"推論レベルを {await self.think_label(st)} にしました。")
 
     async def send_text(self, chat_id: int, text: str, reply_to: int | None = None) -> None:
         """Send an LLM answer: ``` blocks become Telegram code blocks (monospace, tap to copy).
@@ -401,7 +458,8 @@ class Bot:
             typing = asyncio.create_task(self._typing(chat_id, stop))
             try:
                 res = await chat.ask(self.S.load_conv(cid), text, [C.IMG_DIR / n for n in names], model,
-                                     allow_tool=force is None)
+                                     allow_tool=force is None, effort=st.get("think"),
+                                     search=st.get("search", C.WEB_SEARCH))
             except Exception as e:  # noqa: BLE001
                 log.warning("chat failed: %s", e)
                 await self.send_text(chat_id, f"⚠️ 会話 AI でエラーが起きました: {e}", reply_to)
