@@ -294,9 +294,10 @@ async def ask(conv: dict, text: str, images: list, model: str, allow_tool: bool 
     if tools:
         body["tools"] = tools
         body["tool_choice"] = "auto"
-    if effort:
-        effort = fit_effort(effort, await supported_efforts(model))
-    thinking = effort not in (None, "none")
+    levels = await supported_efforts(model)
+    effort = fit_effort(effort, levels)
+    # Models without a "none" level (Kimi, GLM) always reason, also when no level is set.
+    thinking = effort not in (None, "none") or bool(levels and "none" not in levels)
     if effort:
         body["reasoning_effort"] = effort
     if thinking:
