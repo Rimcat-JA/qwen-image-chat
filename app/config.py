@@ -134,6 +134,10 @@ NANOGPT_MODEL_CHOICES = {
 _extra = _get("nanogpt_model_choices", {})  # {"name": "model/id"} in local.json adds more
 if isinstance(_extra, dict):
     NANOGPT_MODEL_CHOICES.update({k: (v, v) for k, v in _extra.items()})
+# Web search in chat (NanoGPT's search API, Linkup): the model searches when it needs to.
+# Each search is billed to the NanoGPT balance, not the subscription ($0.006 as of 2026-12).
+WEB_SEARCH = bool(_get("web_search", True))  # default for chats that never used /search
+WEB_SEARCH_MAX = int(_get("web_search_max", 3))  # searches per message at most; 0 = off for everyone
 CHAT_HISTORY_TURNS = int(_get("chat_history_turns", 20))
 # Replaces the assistant's persona (who it is, how it answers); see chat.PERSONA.
 # The rules for when to make an image are always added after it.
